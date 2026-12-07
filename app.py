@@ -12,14 +12,119 @@ PCT_METRICS = [
 ]
 
 
+def _first(df, *names):
+    """Latest value of the first matching line item in a statement, or None."""
+    if df is None or df.empty:
+        return None
+    for n in names:
+        if n in df.index:
+            s = df.loc[n].astype(float).dropna()
+            if not s.empty:
+                return float(s.sort_index().iloc[-1])
+    return None
+
+
+def _ttm(qdf, adf, *names):
+    """Trailing-twelve-month sum from quarterly data; falls back to latest annual."""
+    if qdf is not None and not qdf.empty:
+        for n in names:
+            if n in qdf.index:
+                s = qdf.loc[n].astype(float).dropna().sort_index()
+                if len(s) >= 4:
+                    return float(s.iloc[-4:].sum())
+    return _first(adf, *names)
+
+
+def _fast_info(t) -> dict:
+    """Lightweight quote data. Uses different Yahoo endpoints than Ticker.info."""
+    out = {}
+    try:
+        fi = t.fast_info
+        for key, fast_key in [("marketCap", "market_cap"), ("currentPrice", "last_price"),
+                              ("sharesOutstanding", "shares")]:
+            try:
+                v = fi[fast_key]
+                if v:
+                    out[key] = float(v)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+def _calc_beta(ticker: str):
+    """5y monthly beta vs the S&P 500, computed from price history."""
+    try:
+        px_ = yf.download([ticker, "^GSPC"], period="5y", interval="1mo",
+                          auto_adjust=True, progress=False)["Close"]
+        r = px_.pct_change().dropna()
+        return float(r[ticker].cov(r["^GSPC"]) / r["^GSPC"].var())
+    except Exception:
+        return None
+
+
+def fill_missing(info: dict, fast: dict, inc, bal, qinc, ticker: str):
+    """Fill gaps in Yahoo's info dict from other sources. Returns (info, fallbacks_used)."""
+    info = dict(info)
+    used = []
+
+    def setdefault(key, value, label):
+        if not info.get(key) and value:
+            info[key] = value
+            used.append(label)
+
+    for k, v in fast.items():
+        setdefault(k, v, k)
+    if not info.get("marketCap") and info.get("currentPrice") and info.get("sharesOutstanding"):
+        setdefault("marketCap", info["currentPrice"] * info["sharesOutstanding"], "marketCap")
+
+    setdefault("totalDebt", _first(bal, "Total Debt"), "totalDebt")
+    setdefault("totalCash",
+               _first(bal, "Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"),
+               "totalCash")
+
+    if info.get("marketCap") and not info.get("enterpriseValue"):
+        info["enterpriseValue"] = info["marketCap"] + (info.get("totalDebt") or 0) - (info.get("totalCash") or 0)
+        used.append("enterpriseValue")
+
+    ebitda = _ttm(qinc, inc, "EBITDA", "Normalized EBITDA")
+    if info.get("enterpriseValue") and ebitda and ebitda > 0:
+        setdefault("enterpriseToEbitda", info["enterpriseValue"] / ebitda, "enterpriseToEbitda")
+
+    ni = _ttm(qinc, inc, "Net Income")
+    if info.get("marketCap") and ni and ni > 0:
+        setdefault("trailingPE", info["marketCap"] / ni, "trailingPE")
+
+    if not info.get("beta"):
+        setdefault("beta", _calc_beta(ticker), "beta")
+    return info, used
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def load(ticker: str) -> dict:
     t = yf.Ticker(ticker)
+    income = t.financials
+    # Raising means Streamlit does NOT cache the result, so a transient failure isn't stuck for an hour.
+    if income is None or income.empty:
+        raise ValueError("no financial statements returned (bad ticker, or Yahoo is blocking requests)")
+    try:
+        raw = t.info or {}
+    except Exception:
+        raw = {}
+    try:
+        qinc = t.quarterly_financials
+    except Exception:
+        qinc = None
+    balance, cash = t.balance_sheet, t.cashflow
+    info, used = fill_missing(raw, _fast_info(t), income, balance, qinc, ticker)
     return {
-        "info": t.info or {},
-        "income": t.financials,
-        "balance": t.balance_sheet,
-        "cash": t.cashflow,
+        "info": info,
+        "info_ok": bool(raw.get("longName") or raw.get("marketCap")),
+        "fallbacks": used,
+        "income": income,
+        "balance": balance,
+        "cash": cash,
     }
 
 
@@ -120,6 +225,8 @@ with st.sidebar:
     st.header("Companies")
     ticker = st.text_input("Primary ticker (e.g. target)", "AAPL").strip().upper()
     compare = st.text_input("Comparison ticker (e.g. acquirer)", "MSFT").strip().upper()
+    if st.button("Refresh data"):
+        st.cache_data.clear()
 
 if not ticker:
     st.stop()
@@ -138,7 +245,13 @@ if data["income"] is None or data["income"].empty:
 info = data["info"]
 ratios = compute_ratios(data)
 
-st.subheader(f"{info.get('longName', ticker)} ({ticker})")
+name = info.get("longName")
+st.subheader(f"{name} ({ticker})" if name else ticker)
+if data["fallbacks"]:
+    st.caption(
+        "Yahoo's quote data was incomplete, so some figures are computed from the statements and "
+        "price history instead (P/E and EV/EBITDA use trailing-four-quarter earnings where available)."
+    )
 c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric("Market cap ($B)", f"{info['marketCap'] / 1e9:,.1f}" if info.get("marketCap") else "n/a")
 c2.metric("EV ($B)", f"{info['enterpriseValue'] / 1e9:,.1f}" if info.get("enterpriseValue") else "n/a")
